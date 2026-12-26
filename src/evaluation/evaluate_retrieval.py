@@ -1,10 +1,12 @@
 import json
+import logging
 import pytest
 from datasets import Dataset
 from ragas import evaluate
 from ragas.metrics import context_precision, context_recall
 from src.service.vectorstore import get_documents, get_documents_without_metadata
 
+logger = logging.getLogger(__name__)
 
 def run_retrieval(query: str) -> list[str]:   
     raw_results = get_documents_without_metadata(query)
@@ -63,7 +65,7 @@ def test_retrieval_quality_batch():
 
     failures = []
     for i, (p, r) in enumerate(zip(precisions, recalls)):
-        print(f"precisions : {p}, recalls : {r} ")
+        logger.info("Retrieval sample=%s precision=%s recall=%s", i, p, r)
         passed = p >= THRESHOLD and r >= THRESHOLD
         if not passed:
             failures.append((i, questions[i], p, r))
@@ -71,8 +73,11 @@ def test_retrieval_quality_batch():
     avg_precision = sum(precisions) / len(precisions)
     avg_recall    = sum(recalls)    / len(recalls)
 
-    print(f"avg_precision : {avg_precision}")
-    print(f"avg_recall : {avg_recall}")
+    logger.info(
+        "Average retrieval precision=%s recall=%s",
+        avg_precision,
+        avg_recall,
+    )
 
     assert avg_precision > 0.8
     assert avg_recall > 0.8

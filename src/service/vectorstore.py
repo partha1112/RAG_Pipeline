@@ -1,3 +1,5 @@
+import logging
+
 from langchain_core.documents import Document
 from langchain_pinecone import PineconeVectorStore
 from dotenv import load_dotenv
@@ -9,6 +11,7 @@ from pinecone import Pinecone
 from src.llm import embeddings
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 pc = Pinecone()
 
@@ -36,9 +39,11 @@ bm25_encoder = BM25Encoder()
 bm25_encoder.load("bm25_params.json")
 
 reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+logger.info("Vector stores and reranker initialized")
 
 
 def get_headers(input_query: str) -> dict:
+    logger.debug("Resolving document headers")
     header_results = headers_vectorstore.similarity_search_with_score(
         input_query,
         k=1,
@@ -87,7 +92,7 @@ def get_documents(user_query: str) -> list:
     else:
         pinecone_filter = None
 
-    print(f"Applied Pinecone filter: {pinecone_filter}")
+    logger.debug("Applied Pinecone filter=%s", pinecone_filter)
 
     chunk_results = chunks_vectorstore.similarity_search_with_score(
         query=user_query,
@@ -98,75 +103,23 @@ def get_documents(user_query: str) -> list:
     return bm25_and_rerank_docs(user_query, chunk_results)
 
 
-def bm25_and_rerank_docs( user_query: str, semantic_data: list ) -> list:
-    if not semantic_data:
-        return []
-
-    query_sparse = bm25_encoder.encode_queries(user_query)
-
-    if isinstance(query_sparse, list):
-        query_sparse = query_sparse[0] if query_sparse else {}
-
-    query_dict = dict(
-        zip(
-            query_sparse.get("indices", []),
-            query_sparse.get("values", []),
-        )
-    )
-
-    hybrid_scored_docs = []
-
-    for doc, vector_score in semantic_data:
-        doc_sparse = bm25_encoder.encode_documents(doc.page_content)
-
-        if isinstance(doc_sparse, list):
-            doc_sparse = doc_sparse[0] if doc_sparse else {}
-
-        doc_dict = dict(
-            zip(
-                doc_sparse.get("indices", []),
-                doc_sparse.get("values", []),
-            )
-        )
-
-        bm25_score = sum(
-            query_dict.get(token_id, 0.0) * weight
-            for token_id, weight in doc_dict.items()
-        )
-
-        hybrid_score = vector_score + bm25_score
-        hybrid_scored_docs.append((doc, hybrid_score))
-
-    hybrid_scored_docs.sort(
-        key=lambda item: item[1],
-        reverse=True,
-    )
-
-    query_doc_pairs = [
-        [user_query, doc.page_content]
-        for doc, _score in hybrid_scored_docs
-    ]
-
-    rerank_scores = reranker.predict(query_doc_pairs)
-
-    scored_docs = list(
-        zip(
-            [doc for doc, _score in hybrid_scored_docs],
-            rerank_scores,
-        )
-    )
-
-    scored_docs.sort(
-        key=lambda item: float(item[1]),
-        reverse=True,
-    )
-
-    return scored_docs[:3]
+def bm25_and_rerank_docs(query: str, documents: list[str], top_k: int = 3) -> list[tuple[str, float]]:
+    tokenized_corpus = [doc.lower().split() for doc in documents]
+    bm25 = BM25Okapi(tokenized_corpus)
+    
+    tokenized_query = query.lower().split()
+    scores = bm25.get_scores(tokenized_query)
+    
+    scored_docs = list(zip(documents, scores))
+    scored_docs.sort(key=lambda item: item[1], reverse=True)
+    
+    return scored_docs[:top_k]
 
 
 
 def get_documents_without_metadata(user_query: str):
     candidate_k = 5
+    logger.debug("Retrieving top_k=%s chunk candidates", candidate_k)
 
     chunk_results = chunks_vectorstore.similarity_search_with_score(
         query=user_query,
@@ -182,6 +135,7 @@ def get_documents_without_metadata(user_query: str):
 
 def add_to_cache(rewritten_input : str, res_str : str ):
     if index_name not in [index.name for index in pc.list_indexes()]:
+        logger.info("Creating Pinecone cache index name=%s", index_name)
         pc.create_index(
             name=index_name,
             dimension=768,  
@@ -200,16 +154,18 @@ def add_to_cache(rewritten_input : str, res_str : str ):
     namespace="cache",
     )
 
-    print(vector_store)
+    logger.info("Added response to Pinecone cache namespace=%s", "cache")
 
 def fetch_from_cache(user_query: str):
+    logger.debug("Searching Pinecone cache")
     cache_results = cache_vectorstore.similarity_search_with_score(
             query=user_query,
             k=1
         )
-    print(cache_results)
     if cache_results and len(cache_results)>0:
         document, score = cache_results[0]
+        logger.debug("Top cache score=%s", score)
         if score >= 0.95:
+            logger.info("Cache entry matched with score=%s", score)
             return document.metadata["llm_response"]
     return None

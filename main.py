@@ -1,5 +1,10 @@
+import logging
+
+logger = logging.getLogger(__name__)
+
+
 def main():
-    print("Hello from rag-pipeline!")
+    logger.info("RAG pipeline application started")
 
 
 if __name__ == "__main__":

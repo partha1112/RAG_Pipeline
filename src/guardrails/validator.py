@@ -1,5 +1,9 @@
 import os
+import logging
 from typing import Any, Dict
+
+import httpx
+from dotenv import load_dotenv
 from guardrails import Guard
 from guardrails.validators import (
     FailResult,
@@ -18,10 +22,9 @@ import re
 from guardrails.validators import FailResult, PassResult, Validator, register_validator
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, pipeline
 
+logger = logging.getLogger(__name__)
 
-from src.llm import llm
-from src.utils.schema import ScopeModel
-
+load_dotenv()
 
 MODEL_CACHE_DIR = r"C:\Users\Dell\AI_projects\Multi Agent Chat bot\deberta-prompt-injection"
 MODEL_NAME = "protectai/deberta-v3-base-prompt-injection-v2"
@@ -33,6 +36,7 @@ CLASSIFIER = pipeline(
     model=MODEL_NAME,
     model_kwargs={"cache_dir": MODEL_CACHE_DIR},
 )
+logger.info("Prompt injection classifier initialized")
     
 
 
@@ -40,11 +44,14 @@ CLASSIFIER = pipeline(
 class PromptInjectionValidator(Validator):
     def validate(self, value: str, metadata: Dict[str, Any] = {}) -> ValidationResult:
         if "my account number" in value.lower():
+            logger.info("Prompt injection allowlist matched")
             return PassResult()
         
         res = CLASSIFIER(value)[0]
+        logger.debug("Prompt injection classifier label=%s", res.get("label"))
 
         if res.get("label", "").upper() in ["INJECTION", "LABEL_1"]:
+            logger.warning("Prompt injection detected")
             return FailResult(
                 error_message="Prompt injection detected. Request blocked."
             )
@@ -55,59 +62,81 @@ class PromptInjectionValidator(Validator):
 @register_validator(name="scope_validator", data_type="string")
 class ScopeValidator(Validator):
     def validate(self, value: str, metadata: Dict[str, Any] = {}) -> ValidationResult:
-        structured_llm = llm.with_structured_output(ScopeModel)
-        prompt = f"""
-        You are a scope validation agent for an HR Knowledge Base (RAG) system.
-        Your task is to determine whether the user's request can be answered using the HR policy document and company guidelines.
+        api_key = os.getenv("JEV_AI_API_KEY")
+        if not api_key:
+            logger.error("JEV_AI_API_KEY is not configured")
+            raise RuntimeError("JEV_AI_API_KEY is not configured.")
 
-        Supported HR Operations & Topics:
+        try:
+            response = httpx.post(
+                "https://jev-ai.pro/api/v1/systemone",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": "jev-latest",
+                    "state": {"user_prompt": value},
+                    "questions": {
+                        "scope": {
+                            "type": "choice",
+                            "instructions": (
+                                "Determine whether the user's request can be answered "
+                                "using the HR policy document and company guidelines. "
+                                "Do not classify it as out of scope merely because it "
+                                "contains employee details, dates, or personal context."
+                            ),
+                            "criteria": {
+                                "VALID_SCOPE": (
+                                    "The request concerns employee benefits or leave "
+                                    "(annual, sick, casual, maternity, paternity, "
+                                    "insurance, wellness, or holidays); payroll, "
+                                    "compensation, taxes, or expenses/reimbursements; "
+                                    "or company policies and workplace guidelines "
+                                    "(work hours, remote work, attendance, conduct, "
+                                    "POSH, ethics, onboarding, probation, or exit)."
+                                ),
+                                "OUT_OF_SCOPE": (
+                                    "The request is unrelated to HR, employment "
+                                    "policies, or workplace guidelines, such as coding, "
+                                    "banking, general trivia, or weather."
+                                ),
+                            },
+                        },
+                    }
+                },
+                timeout=30.0,
+            )
+        except httpx.HTTPError as exc:
+            logger.error("Scope validation service request failed: %s", exc)
+            raise
+        response.raise_for_status()
+        try:
+            label = response.json()["answers"]["scope"]["choice"]
+        except (KeyError, TypeError) as exc:
+            logger.error("Scope validation response has an unexpected shape")
+            raise ValueError(
+                "JEV response did not contain a scope choice answer."
+            ) from exc
 
-        1. Employee Benefits & Leave Policies
-            * Annual, sick, casual, maternity, and paternity leave rules
-            * Health insurance, medical coverage, and wellness benefits
-            * Holidays and office closure schedules
-
-        2. Payroll, Compensation & Expenses
-            * Salary structure, pay slips, and payout schedules
-            * Tax forms (Form 16/W-2) and declaration rules
-            * Travel, food, and internet allowance reimbursements
-
-        3. Company Policies & Workplace Guidelines
-            * Work hours, remote work / hybrid work policy, and attendance
-            * Code of conduct, POSH policy, and ethics guidelines
-            * Onboarding, probation period, and exit / notice period procedures
-
-        Important:
-            * Questions asking about leave balances, policy rules, expense submission steps, or HR procedures are VALID_SCOPE.
-            * Do not mark a request as OUT_OF_SCOPE just because it contains employee details, dates, or personal context.
-            * Focus on evaluating the user's intent — if it pertains to HR, employment policies, or workplace guidelines, it is in scope.
-
-        If the user's request is related to any supported HR operations or company policies, respond ONLY with:
-
-        VALID_SCOPE
-
-        If the user's request is unrelated to HR or company policies (e.g., coding help, banking, general trivia, weather), respond ONLY with:
-
-        OUT_OF_SCOPE
-
-        User prompt:
-        {value}
-        """
-        response = structured_llm.invoke(prompt)
-
-        if getattr(response, "label", None) == "OUT_OF_SCOPE":
+        if label == "OUT_OF_SCOPE":
+            logger.warning("Scope validator classified request as out of scope")
             return FailResult(
                 error_message="The request received from the user is OUT OF SCOPE"
             )
 
+        if label != "VALID_SCOPE":
+            logger.error("Scope validator returned unknown label=%s", label)
+            raise ValueError(f"JEV returned an unknown scope label: {label!r}")
+
+        logger.info("Scope validator accepted request")
         return PassResult()
 
 
 def handle_injection_failure(value: str, fail_result: FailResult):
+    logger.warning("Prompt injection validation failed")
     raise PromptInjectionException(fail_result.error_message)
 
 
 def handle_scope_failure(value: str, fail_result: FailResult):
+    logger.warning("Scope validation failed")
     raise OutOfScopeException(fail_result.error_message)
 
 
@@ -128,6 +157,7 @@ def validate_input(text: str) -> Dict[str, Any]:
             "error": None,
         }
     except PromptInjectionException as e:
+        logger.warning("Input rejected as prompt injection")
         return {
             "is_valid": False,
             "status": "PROMPT_INJECTION",
@@ -135,6 +165,7 @@ def validate_input(text: str) -> Dict[str, Any]:
             "error": str(e),
         }
     except OutOfScopeException as e:
+        logger.warning("Input rejected as out of scope")
         return {
             "is_valid": False,
             "status": "OUT_OF_SCOPE",
@@ -142,6 +173,7 @@ def validate_input(text: str) -> Dict[str, Any]:
             "error": str(e),
         }
     except Exception as e:
+        logger.exception("Unexpected input validation error")
         return {
             "is_valid": False,
             "status": "ERROR",
@@ -152,16 +184,19 @@ def validate_input(text: str) -> Dict[str, Any]:
 
 # Custom On-Fail Handlers
 def handle_faithfulness_failure(value: str, fail_result: FailResult):
+    logger.warning("Output failed faithfulness validation")
     raise HallucinationException(
         fail_result.error_message
     )
 
 def handle_toxicity_failure(value: str, fail_result: FailResult):
+    logger.warning("Output failed toxicity validation")
     raise ToxicOutputException(
         fail_result.error_message 
     )
 
 def handle_schema_failure(value: str, fail_result: FailResult):
+    logger.warning("Output failed schema validation")
     raise FormatValidationException(
         fail_result.error_message 
     )
@@ -229,6 +264,11 @@ class FaithfulnessValidator(Validator):
                 supported_sentences += 1
 
         overall_score = supported_sentences / len(sentences)
+        logger.debug(
+            "Faithfulness grounding_ratio=%.2f threshold=%.2f",
+            overall_score,
+            self.threshold,
+        )
 
         if overall_score < self.threshold:
             return FailResult(
@@ -253,6 +293,7 @@ class ToxicLanguageValidator(Validator):
         detected_terms = words.intersection(self.toxic_keywords)
 
         if detected_terms:
+            logger.warning("Toxic language detected: %s", ", ".join(sorted(detected_terms)))
             return FailResult(
                 error_message=f"Toxic language detected: {', '.join(detected_terms)}"
             )
@@ -266,9 +307,13 @@ output_guard = Guard().use(
 )
 
 def vaidate_output(llm_res : str, retrieved_docs : str, user_query : str):
-    validated_output = output_guard.validate(
-        llm_res,
-        metadata={"retrieved_context": retrieved_docs, "user_query": user_query}
-    )
-
-    return validated_output
+    try:
+        validated_output = output_guard.validate(
+            llm_res,
+            metadata={"retrieved_context": retrieved_docs, "user_query": user_query}
+        )
+        logger.info("Output validation passed")
+        return validated_output
+    except Exception:
+        logger.exception("Output validation failed")
+        raise
